@@ -976,7 +976,7 @@ const INV_SEED = [
 }, {
   id: 6,
   name: "Kasukus (Green Peas)",
-  unit: "kasukus",
+  unit: "buckets",
   stock: 0,
   reorder: 3,
   costPer: 0,
@@ -2968,16 +2968,6 @@ function App() {
   const [loginPinInput, setLoginPinInput] = useState("");
   const [loginPinConfirm, setLoginPinConfirm] = useState("");
   const [loginError, setLoginError] = useState("");
-
-  // The cross-hotel Admin dashboard (in the outer cloud toolbar, separate
-  // from this React app) must never be reachable from a plain Operator PIN
-  // session — only once the in-app Manager PIN has actually been entered.
-  // That toolbar is rendered outside React, so tell it about mode changes
-  // explicitly rather than relying on it to read React state.
-  useEffect(function () {
-    if (window.notifyAppMode) window.notifyAppMode(appAuthed ? userMode : "locked");
-  }, [appAuthed, userMode]);
-
   const resetLoginFlow = function () {
     setLoginRole(null);
     setLoginStep("choose");
@@ -21307,6 +21297,13 @@ function App() {
   }(), mod === "opreport" && userMode === "operator" && function () {
     const todayOrders = orders.filter(o => o.date === opReportDate && !o.voided);
 
+    // Current effective (discounted) price per menu item id — used so the
+    // report always reflects today's live pricing/discounts rather than
+    // whatever price happened to be stored on the order at sale time.
+    // Falls back to the order's stored price for items no longer on the menu.
+    const menuPriceById = {};
+    (menuItems || []).forEach(m => { menuPriceById[m.id] = effectivePrice(m); });
+
     // Flatten every order into one row per menu item, carrying the
     // parent order's number, type, payment method and paid/unpaid status.
     const saleRows = [];
@@ -21314,13 +21311,16 @@ function App() {
       const paymentLabel = o.unpaid ? "Unpaid (Tab)" : (o.payment === "cash" ? "Cash" : "M-Pesa");
       const statusLabel = o.unpaid ? "Unpaid" : "Paid";
       (o.items || []).forEach(item => {
+        const currentPrice = Object.prototype.hasOwnProperty.call(menuPriceById, item.id)
+          ? menuPriceById[item.id]
+          : (item.price || 0);
         saleRows.push({
           orderNo: o.no,
           type: o.type,
           itemName: item.name,
           qty: item.qty || 1,
-          price: item.price || 0,
-          lineTotal: (item.price || 0) * (item.qty || 1),
+          price: currentPrice,
+          lineTotal: currentPrice * (item.qty || 1),
           payment: paymentLabel,
           status: statusLabel,
           unpaid: !!o.unpaid
@@ -24675,65 +24675,9 @@ function autoResizeCols(sh, skipCols) {
     }, "\u2705 Save Changes"))))));
   }());
 }
-// ── Crash safety net ─────────────────────────────────────────────────
-// If any component throws during render, React unmounts the whole tree by
-// default, leaving a blank white screen with no explanation — the operator
-// has no way to tell that their data is still safe (it's in localStorage +
-// synced to the cloud independently of the UI). This catches that and shows
-// a reassuring, recoverable message instead of silence.
-class AppErrorBoundary extends React.Component {
-  constructor(props) {
-    super(props);
-    this.state = { hasError: false, error: null };
-  }
-  static getDerivedStateFromError(error) {
-    return { hasError: true, error: error };
-  }
-  componentDidCatch(error, info) {
-    console.error('[AppErrorBoundary] Caught render error:', error, info);
-  }
-  render() {
-    if (this.state.hasError) {
-      return React.createElement("div", {
-        style: {
-          minHeight: "100vh",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          padding: 24,
-          background: "#0F0A06",
-          color: "#F7EDD8",
-          fontFamily: "Inter, -apple-system, sans-serif",
-          textAlign: "center"
-        }
-      }, React.createElement("div", { style: { maxWidth: 420 } },
-        React.createElement("div", { style: { fontSize: 40, marginBottom: 12 } }, "⚠️"),
-        React.createElement("div", { style: { fontSize: 18, fontWeight: 800, marginBottom: 8 } }, "Something went wrong"),
-        React.createElement("div", { style: { fontSize: 14, color: "#C9B8A0", marginBottom: 20, lineHeight: 1.6 } },
-          "Your sales and stock data is safe — it's saved on this device and synced to the cloud independently of this screen. Reloading usually fixes this."
-        ),
-        React.createElement("button", {
-          onClick: () => window.location.reload(),
-          style: {
-            background: "#E8834A",
-            border: "none",
-            color: "#000",
-            borderRadius: 8,
-            padding: "12px 24px",
-            fontSize: 14,
-            fontWeight: 700,
-            cursor: "pointer"
-          }
-        }, "🔄 Reload App")
-      ));
-    }
-    return this.props.children;
-  }
-}
-
 function mountKitchenApp() {
   const domRoot = ReactDOM.createRoot(document.getElementById('root'));
-  domRoot.render(React.createElement(AppErrorBoundary, null, React.createElement(App, null)));
+  domRoot.render(React.createElement(App, null));
 }
 window.mountKitchenApp = mountKitchenApp;
 </script>
@@ -24976,32 +24920,15 @@ function renderAuthForm() {
   render();
 }
 
-// Mirrors the React app's in-app role ("operator" | "manager" | "locked" while
-// on the PIN screen). The cross-hotel Admin button must only ever be offered
-// when this is "manager" — never for a plain Operator PIN session, even on
-// the hotel owner's own device/account.
-let appModeForToolbar = "locked";
-let toolbarIsAdmin = false;
-let toolbarView = "kitchen";
-
-function shouldShowAdminBtn() {
-  if (!toolbarIsAdmin) return false;
-  if (toolbarView === "admin") return true; // already in the cross-hotel view — keep the way back visible
-  return appModeForToolbar === "manager";
-}
-
 function renderToolbar(isAdmin, view) {
-  toolbarIsAdmin = isAdmin;
-  toolbarView = view;
   const bar = document.getElementById('cloudToolbar');
   bar.style.display = 'flex';
-  const showAdminBtn = shouldShowAdminBtn();
   bar.innerHTML = `
     <span class="ct-status" id="ctStatus"><span class="ct-dot"></span>Synced</span>
-    ${showAdminBtn ? `<button id="ctAdminBtn" class="${view === 'admin' ? 'ct-admin' : ''}">${view === 'admin' ? '🍳 My Kitchen' : '📊 Admin'}</button>` : ''}
+    ${isAdmin ? `<button id="ctAdminBtn" class="${view === 'admin' ? 'ct-admin' : ''}">${view === 'admin' ? '🍳 My Kitchen' : '📊 Admin'}</button>` : ''}
     <button id="ctLogoutBtn">Sign out</button>
   `;
-  if (showAdminBtn) {
+  if (isAdmin) {
     document.getElementById('ctAdminBtn').addEventListener('click', () => {
       if (view === 'admin') showKitchenApp(); else showAdminView();
     });
@@ -25013,12 +24940,6 @@ function renderToolbar(isAdmin, view) {
     location.reload();
   });
 }
-
-// Called by the React app whenever its in-app operator/manager mode changes.
-window.notifyAppMode = function (mode) {
-  appModeForToolbar = mode;
-  if (toolbarView === "kitchen") renderToolbar(toolbarIsAdmin, toolbarView);
-};
 
 function setSyncStatus(ok) {
   const el = document.getElementById('ctStatus');
