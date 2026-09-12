@@ -21297,36 +21297,46 @@ function App() {
   }(), mod === "opreport" && userMode === "operator" && function () {
     const todayOrders = orders.filter(o => o.date === opReportDate && !o.voided);
 
-    // Current effective (discounted) price per menu item id — used so the
-    // report always reflects today's live pricing/discounts rather than
-    // whatever price happened to be stored on the order at sale time.
-    // Falls back to the order's stored price for items no longer on the menu.
-    const menuPriceById = {};
-    (menuItems || []).forEach(m => { menuPriceById[m.id] = effectivePrice(m); });
-
     // Flatten every order into one row per menu item, carrying the
     // parent order's number, type, payment method and paid/unpaid status.
+    // Each order's checkout-level discount (order.discount, entered as a
+    // flat Kes amount against the whole order) is distributed across its
+    // line items in proportion to their gross value, so the itemised rows
+    // — and the grand total below — tie out exactly to order.total, which
+    // is what actually hit the drawer/M-Pesa and what Cash Reconciliation
+    // uses. Without this, line items reported their full pre-discount
+    // price and the report never agreed with reconciliation.
     const saleRows = [];
     todayOrders.forEach(o => {
       const paymentLabel = o.unpaid ? "Unpaid (Tab)" : (o.payment === "cash" ? "Cash" : "M-Pesa");
       const statusLabel = o.unpaid ? "Unpaid" : "Paid";
-      (o.items || []).forEach(item => {
-        const currentPrice = Object.prototype.hasOwnProperty.call(menuPriceById, item.id)
-          ? menuPriceById[item.id]
-          : (item.price || 0);
+      const items = o.items || [];
+      const orderDiscount = o.discount || 0;
+      const grossSubtotal = items.reduce((s, i) => s + (i.price || 0) * (i.qty || 1), 0);
+      items.forEach(item => {
+        const grossLineTotal = (item.price || 0) * (item.qty || 1);
+        // Share of this order's discount attributable to this line, sized
+        // to its portion of the order's gross value. Guard against a zero
+        // subtotal (shouldn't happen, but avoids a divide-by-zero).
+        const lineDiscount = orderDiscount > 0 && grossSubtotal > 0
+          ? orderDiscount * (grossLineTotal / grossSubtotal)
+          : 0;
+        const netLineTotal = Math.max(0, grossLineTotal - lineDiscount);
         saleRows.push({
           orderNo: o.no,
           type: o.type,
           itemName: item.name,
           qty: item.qty || 1,
-          price: currentPrice,
-          lineTotal: currentPrice * (item.qty || 1),
+          price: item.qty ? netLineTotal / item.qty : 0,
+          lineTotal: netLineTotal,
+          discount: lineDiscount,
           payment: paymentLabel,
           status: statusLabel,
           unpaid: !!o.unpaid
         });
       });
     });
+    const grandDiscount = saleRows.reduce((s, r) => s + (r.discount || 0), 0);
     const grandTotal = saleRows.reduce((s, r) => s + r.lineTotal, 0);
     const grandQty = saleRows.reduce((s, r) => s + r.qty, 0);
 
