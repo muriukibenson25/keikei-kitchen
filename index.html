@@ -4373,6 +4373,8 @@ function App() {
   const [settleMethod, setSettleMethod] = useState("cash");
   const [settleCashReceived, setSettleCashReceived] = useState("");
   const [voidOrderId, setVoidOrderId] = useState(null); // order id pending void confirmation
+  const [voidPin, setVoidPin] = useState(""); // manager PIN entered to authorize a void
+  const [voidPinError, setVoidPinError] = useState("");
   const [editOrderId, setEditOrderId] = useState(null); // order id being edited
   const [editOrderCart, setEditOrderCart] = useState([]); // working cart for edit
   const [editOrderDateId, setEditOrderDateId] = useState(null); // order id whose date is being corrected
@@ -4835,15 +4837,26 @@ function App() {
   };
 
   // ── Void (cancel) a completed order ──────────────────────────────
-  const voidOrder = function (orderId) {
+  // Requires the Manager PIN (read from voidPin state, entered in the void
+  // confirmation modal) — voiding reverses a recorded cash/M-Pesa sale, so
+  // it needs the same authorization bar as other till-affecting actions.
+  const voidOrder = async function (orderId) {
     const order = orders.find(function (o) {
       return o.id === orderId;
     });
     if (!order) return;
+    if (!managerPin) { setVoidPinError("Set a manager PIN first (Cash Reg \u2192 day close sets one up)."); return; }
+    const ok = await pinMatches(voidPin, managerPin);
+    if (!ok) { setVoidPinError("Incorrect PIN"); return; }
     const t = new Date().toLocaleTimeString("en-KE", {
       hour: "2-digit",
       minute: "2-digit"
     });
+    // Reversal entries are dated to the order's own date, not today — a
+    // void corrects the day the sale actually happened, so that day's cash
+    // log/reconciliation reflects it. Backdating it into today's log would
+    // misattribute an old sale's reversal against today's till.
+    const reversalDate = order.date || currentDate;
     // Reverse cash/mpesa movement
     if (order.payment === "cash" && !order.unpaid) {
       setDrawer(function (d) {
@@ -4858,7 +4871,7 @@ function App() {
           note: "VOID Order #" + order.no,
           time: t,
           dir: "out",
-          date: currentDate
+          date: reversalDate
         }]);
       });
     } else if (order.payment === "mpesa" && !order.unpaid) {
@@ -4871,7 +4884,7 @@ function App() {
           note: "VOID Order #" + order.no,
           time: t,
           dir: "mpesa-out",
-          date: currentDate
+          date: reversalDate
         }]);
       });
     }
@@ -4905,6 +4918,19 @@ function App() {
       }
       return updated;
     });
+    // Restore finished-portion menu stock (the "Available: X" counter),
+    // which checkout() decrements per item sold — void must give it back,
+    // the same way it already gives raw ingredient stock back above.
+    setMenuStockLevels(function (prevLevels) {
+      var updated = Object.assign({}, prevLevels);
+      (order.items || []).forEach(function (cartItem) {
+        var existing = updated[cartItem.id] || { current: 0, min: 0, max: 100, status: "available" };
+        updated[cartItem.id] = Object.assign({}, existing, {
+          current: Math.round((existing.current + (cartItem.qty || 0)) * 1000) / 1000
+        });
+      });
+      return updated;
+    });
     // Mark order as voided (keep in history for audit trail)
     setOrders(function (prev) {
       return prev.map(function (o) {
@@ -4916,6 +4942,8 @@ function App() {
       });
     });
     setVoidOrderId(null);
+    setVoidPin("");
+    setVoidPinError("");
   };
 
   // ── Save edits to an existing order ──────────────────────────────
@@ -4935,6 +4963,9 @@ function App() {
       hour: "2-digit",
       minute: "2-digit"
     });
+    // Dated to the order's own day, not today — same reasoning as void:
+    // the correction belongs to the day the sale happened.
+    const editReversalDate = order.date || currentDate;
     // Adjust cash/drawer for the difference
     if (!order.unpaid) {
       if (order.payment === "cash") {
@@ -4950,7 +4981,7 @@ function App() {
             note: "Edit Order #" + order.no + (diff > 0 ? " +Kes " + diff : " −Kes " + Math.abs(diff)),
             time: t,
             dir: diff > 0 ? "in" : "out",
-            date: currentDate
+            date: editReversalDate
           }]);
         });
       } else if (order.payment === "mpesa") {
@@ -4963,7 +4994,7 @@ function App() {
             note: "Edit Order #" + order.no + (diff > 0 ? " +Kes " + diff : " −Kes " + Math.abs(diff)),
             time: t,
             dir: diff > 0 ? "mpesa" : "mpesa-out",
-            date: currentDate
+            date: editReversalDate
           }]);
         });
       }
@@ -5015,6 +5046,26 @@ function App() {
       });
     });
     setInv(updatedInv);
+    // Give back the old items' portions, then take the new items' portions —
+    // same restore-then-deduct pattern as the ingredient stock just above.
+    // Without this, editing an order's items never touches the "Available: X"
+    // portion counter that checkout() decremented, so it silently drifts.
+    setMenuStockLevels(function (prevLevels) {
+      var updated = Object.assign({}, prevLevels);
+      (order.items || []).forEach(function (cartItem) {
+        var existing = updated[cartItem.id] || { current: 0, min: 0, max: 100, status: "available" };
+        updated[cartItem.id] = Object.assign({}, existing, {
+          current: Math.round((existing.current + (cartItem.qty || 0)) * 1000) / 1000
+        });
+      });
+      editOrderCart.forEach(function (cartItem) {
+        var existing = updated[cartItem.id] || { current: 0, min: 0, max: 100, status: "available" };
+        updated[cartItem.id] = Object.assign({}, existing, {
+          current: Math.max(0, Math.round((existing.current - (cartItem.qty || 0)) * 1000) / 1000)
+        });
+      });
+      return updated;
+    });
     setOrders(function (prev) {
       return prev.map(function (o) {
         return o.id === orderId ? Object.assign({}, o, {
@@ -23974,6 +24025,11 @@ function autoResizeCols(sh, skipCols) {
       return x.id === voidOrderId;
     });
     if (!o) return null;
+    // Distribute any order-level discount across the displayed line items,
+    // proportional to gross value, so this list sums to the same "Total"
+    // shown below it instead of the pre-discount gross figure.
+    const voidGrossSubtotal = (o.items || []).reduce(function (s, i) { return s + i.price * i.qty; }, 0);
+    const voidOrderDiscount = o.discount || 0;
     return /*#__PURE__*/React.createElement("div", {
       style: {
         position: "fixed",
@@ -24009,7 +24065,18 @@ function autoResizeCols(sh, skipCols) {
         color: C.muted,
         marginBottom: 12
       }
-    }, "This will reverse the Kes ", o.total.toLocaleString(), " ", o.payment === "cash" ? "cash" : "M-Pesa", " transaction and restore inventory. The order will be kept in history as VOIDED."), /*#__PURE__*/React.createElement("div", {
+    }, "This will reverse the Kes ", o.total.toLocaleString(), " ", o.payment === "cash" ? "cash" : "M-Pesa", " transaction and restore inventory. The order will be kept in history as VOIDED."), o.date && o.date !== currentDate && /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 11,
+        color: C.gold,
+        background: C.gold + "18",
+        border: "1px solid " + C.gold + "44",
+        borderRadius: 6,
+        padding: "6px 9px",
+        marginBottom: 12,
+        textAlign: "left"
+      }
+    }, "\u26A0\uFE0F This order was placed on ", o.date, ", not today. The reversal will be logged against ", o.date, "."), /*#__PURE__*/React.createElement("div", {
       style: {
         background: C.card,
         borderRadius: 7,
@@ -24019,6 +24086,11 @@ function autoResizeCols(sh, skipCols) {
         textAlign: "left"
       }
     }, o.items.map(function (i) {
+      const grossLine = i.price * i.qty;
+      const lineDiscount = voidOrderDiscount > 0 && voidGrossSubtotal > 0
+        ? voidOrderDiscount * (grossLine / voidGrossSubtotal)
+        : 0;
+      const netLine = Math.max(0, grossLine - lineDiscount);
       return /*#__PURE__*/React.createElement("div", {
         key: i.id,
         style: {
@@ -24030,8 +24102,15 @@ function autoResizeCols(sh, skipCols) {
         style: {
           color: C.gold
         }
-      }, "Kes ", (i.price * i.qty).toLocaleString()));
-    }), /*#__PURE__*/React.createElement("div", {
+      }, "Kes ", netLine.toLocaleString()));
+    }), voidOrderDiscount > 0 && /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        justifyContent: "space-between",
+        marginTop: 3,
+        color: C.red
+      }
+    }, /*#__PURE__*/React.createElement("span", null, "Discount"), /*#__PURE__*/React.createElement("span", null, "-Kes ", voidOrderDiscount.toLocaleString())), /*#__PURE__*/React.createElement("div", {
       style: {
         borderTop: "1px solid " + C.border,
         paddingTop: 5,
@@ -24044,7 +24123,34 @@ function autoResizeCols(sh, skipCols) {
       style: {
         color: C.red
       }
-    }, "Kes ", o.total.toLocaleString()))), /*#__PURE__*/React.createElement("div", {
+    }, "Kes ", o.total.toLocaleString()))), /*#__PURE__*/React.createElement("input", {
+      type: "password",
+      inputMode: "numeric",
+      placeholder: "Manager PIN",
+      value: voidPin,
+      autoFocus: true,
+      onChange: function (e) { setVoidPin(e.target.value); setVoidPinError(""); },
+      onKeyDown: function (e) { if (e.key === "Enter") voidOrder(voidOrderId); },
+      style: {
+        width: "100%",
+        boxSizing: "border-box",
+        background: C.surf2,
+        border: "1px solid " + (voidPinError ? C.red : C.border),
+        borderRadius: 7,
+        padding: "9px 11px",
+        color: C.text,
+        fontSize: 14,
+        letterSpacing: 2,
+        textAlign: "center",
+        marginBottom: voidPinError ? 4 : 12
+      }
+    }), voidPinError && /*#__PURE__*/React.createElement("div", {
+      style: {
+        color: C.red,
+        fontSize: 11,
+        marginBottom: 12
+      }
+    }, voidPinError), /*#__PURE__*/React.createElement("div", {
       style: {
         display: "flex",
         gap: 8
@@ -24052,6 +24158,8 @@ function autoResizeCols(sh, skipCols) {
     }, /*#__PURE__*/React.createElement("button", {
       onClick: function () {
         setVoidOrderId(null);
+        setVoidPin("");
+        setVoidPinError("");
       },
       style: {
         flex: 1,
