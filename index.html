@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+              <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"/>
@@ -24801,12 +24801,7 @@ window.mountKitchenApp = mountKitchenApp;
 </script>
 <script type="module">
 // ════════════════════════════════════════════════════════════════════════════
-// CLOUD AUTH + SYNC BRIDGE
-// Wraps the existing localStorage-based app with Firebase login and a
-// pull-on-login / push-on-interval sync, without touching the app's
-// internal logic. The app itself still reads/writes localStorage exactly
-// as before — this layer just keeps that localStorage mirrored to Firestore
-// per hotel account so data follows the account across devices.
+// CLOUD AUTH + SYNC BRIDGE (chunked storage: no 1 MiB document limit)
 // ════════════════════════════════════════════════════════════════════════════
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.13.2/firebase-app.js";
 import {
@@ -24814,7 +24809,7 @@ import {
   onAuthStateChanged, signOut
 } from "https://www.gstatic.com/firebasejs/10.13.2/firebase-auth.js";
 import {
-  getFirestore, doc, setDoc, getDoc, getDocs, collection, updateDoc
+  getFirestore, doc, setDoc, getDoc, getDocs, collection, updateDoc, writeBatch
 } from "https://www.gstatic.com/firebasejs/10.13.2/firebase-firestore.js";
 
 const firebaseConfig = {
@@ -24832,6 +24827,7 @@ const auth = getAuth(fbApp);
 const db = getFirestore(fbApp);
 const ADMIN_EMAIL = "muriukibenson25@gmail.com";
 const LS_PREFIX = "kkitchen_v1";
+const CHUNK_CHARS = 200000; // safely under 1 MiB even with emoji
 
 let currentUser = null;
 let syncTimer = null;
@@ -24876,45 +24872,71 @@ function applySnapshotToLocalStorage(data) {
   Object.keys(data || {}).forEach(k => localStorage.setItem(k, data[k]));
 }
 
+async function loadSnapshot(uid) {
+  const metaSnap = await getDoc(doc(db, 'hotels', uid, 'chunks', '_meta'));
+  if (!metaSnap.exists()) {
+    // fall back to the old single-document format
+    const old = await getDoc(doc(db, 'hotels', uid, 'appdata', 'snapshot'));
+    return old.exists() ? (old.data().data || {}) : {};
+  }
+  const keys = metaSnap.data().keys || {};
+  const out = {};
+  await Promise.all(Object.keys(keys).map(async (k) => {
+    const parts = await Promise.all(
+      Array.from({ length: keys[k] }, (_, i) =>
+        getDoc(doc(db, 'hotels', uid, 'chunks', encodeURIComponent(k) + '__' + i)))
+    );
+    out[k] = parts.map(p => (p.exists() ? p.data().v : '')).join('');
+  }));
+  return out;
+}
+
 async function pullSnapshot(uid) {
   try {
-    // Guard against clobbering a fresh local edit with a stale cloud copy.
-    // If local was written more recently than it was last successfully
-    // pushed, the cloud doesn't have the latest change yet (e.g. the page
-    // was refreshed before the beforeunload push finished) — push local up
-    // first instead of overwriting it with what's currently in the cloud.
+    // If this device has changes the cloud hasn't received, push first
+    // instead of overwriting local data with an older cloud copy.
     const lastLocalWrite = localStorage.getItem('kk_sync_meta_lastLocalWrite');
     const lastPushedAt = localStorage.getItem('kk_sync_meta_lastPushedAt');
-    const hasUnsyncedLocalChanges = !!lastLocalWrite && (!lastPushedAt || lastLocalWrite > lastPushedAt);
-    if (hasUnsyncedLocalChanges) {
-      console.log('[Cloud] Unsynced local changes detected on load — pushing before pulling');
-      await pushSnapshot(uid);
-      return;
-    }
-    const snap = await getDoc(doc(db, 'hotels', uid, 'appdata', 'snapshot'));
-    applySnapshotToLocalStorage(snap.exists() ? (snap.data().data || {}) : {});
+    const unsynced = !!lastLocalWrite && (!lastPushedAt || lastLocalWrite > lastPushedAt);
+    if (unsynced) { await pushSnapshot(uid); return; }
+    applySnapshotToLocalStorage(await loadSnapshot(uid));
   } catch (e) {
     console.error('[Cloud] pull failed, using local cache', e);
   }
 }
 
+let pushing = false, pushAgain = false;
 async function pushSnapshot(uid) {
+  if (pushing) { pushAgain = true; return; }
+  pushing = true;
   try {
+    const data = collectLocalSnapshot();
+    const keys = {};
+    let batch = writeBatch(db), ops = 0;
+    for (const k of Object.keys(data)) {
+      const s = data[k] || '';
+      const n = Math.max(1, Math.ceil(s.length / CHUNK_CHARS));
+      keys[k] = n;
+      for (let i = 0; i < n; i++) {
+        batch.set(doc(db, 'hotels', uid, 'chunks', encodeURIComponent(k) + '__' + i),
+                  { v: s.slice(i * CHUNK_CHARS, (i + 1) * CHUNK_CHARS) });
+        if (++ops >= 400) { await batch.commit(); batch = writeBatch(db); ops = 0; }
+      }
+    }
     const ts = new Date().toISOString();
-    await setDoc(doc(db, 'hotels', uid, 'appdata', 'snapshot'), {
-      data: collectLocalSnapshot(),
-      updatedAt: ts
-    });
+    batch.set(doc(db, 'hotels', uid, 'chunks', '_meta'), { keys, updatedAt: ts });
+    await batch.commit();
     try { localStorage.setItem('kk_sync_meta_lastPushedAt', ts); } catch (e) {}
     setSyncStatus(true);
   } catch (e) {
     console.error('[Cloud] push failed', e);
-    setSyncStatus(false);
+    setSyncStatus(false, e && e.code ? e.code : (e && e.message));
+  } finally {
+    pushing = false;
+    if (pushAgain) { pushAgain = false; pushSnapshot(uid); }
   }
 }
-// Exposed so a local "Reset All Data" (triggered from the non-module app script)
-// can force-push the cleared state to the cloud BEFORE reloading — otherwise the
-// next pullSnapshot() on reload would pull the old data straight back down.
+// Exposed so the main app script can force a push (e.g. after Reset All Data)
 window.pushSnapshot = pushSnapshot;
 window.getCurrentUid = function () { return currentUser ? currentUser.uid : null; };
 
@@ -24967,16 +24989,13 @@ async function getAllHotelsSummary() {
     const profile = hDoc.data();
     let todayOrders = 0, todayRevenue = 0, totalOrders = 0;
     try {
-      const dataSnap = await getDoc(doc(db, 'hotels', uid, 'appdata', 'snapshot'));
-      if (dataSnap.exists()) {
-        const raw = dataSnap.data().data || {};
-        const orders = raw[LS_PREFIX + '_orders'] ? JSON.parse(raw[LS_PREFIX + '_orders']) : [];
-        const today = raw[LS_PREFIX + '_currentDate'] ? JSON.parse(raw[LS_PREFIX + '_currentDate']) : new Date().toISOString().split('T')[0];
-        const todays = orders.filter(o => o.date === today && !o.voided);
-        todayOrders = todays.length;
-        todayRevenue = todays.reduce((s, o) => s + (o.total || 0), 0);
-        totalOrders = orders.length;
-      }
+      const raw = await loadSnapshot(uid);
+      const orders = raw[LS_PREFIX + '_orders'] ? JSON.parse(raw[LS_PREFIX + '_orders']) : [];
+      const today = raw[LS_PREFIX + '_currentDate'] ? JSON.parse(raw[LS_PREFIX + '_currentDate']) : new Date().toISOString().split('T')[0];
+      const todays = orders.filter(o => o.date === today && !o.voided);
+      todayOrders = todays.length;
+      todayRevenue = todays.reduce((s, o) => s + (o.total || 0), 0);
+      totalOrders = orders.length;
     } catch (e) { /* skip hotel with unreadable data */ }
     results.push({ uid, hotelName: profile.hotelName, email: profile.email, lastLogin: profile.lastLogin, todayOrders, todayRevenue, totalOrders });
   }
@@ -25059,11 +25078,13 @@ function renderToolbar(isAdmin, view) {
   });
 }
 
-function setSyncStatus(ok) {
+function setSyncStatus(ok, reason) {
   const el = document.getElementById('ctStatus');
   if (!el) return;
   el.className = 'ct-status' + (ok ? '' : ' offline');
-  el.innerHTML = `<span class="ct-dot"></span>${ok ? 'Synced' : 'Sync issue'}`;
+  el.style.cursor = ok ? 'default' : 'pointer';
+  el.onclick = ok ? null : () => alert('Sync error: ' + reason);
+  el.innerHTML = `<span class="ct-dot"></span>${ok ? 'Synced' : 'Sync issue: ' + escapeHtml(String(reason || 'unknown'))}`;
 }
 
 function showKitchenApp() {
