@@ -4295,6 +4295,7 @@ function App() {
           name: d.name.trim(),
           cat: d.cat || item.cat,
           price: price,
+          glovoPrice: parseFloat(d.glovoPrice) > 0 ? parseFloat(d.glovoPrice) : undefined,
           icon: d.icon || item.icon,
           portions: d.portions || item.portions,
           available: d.available !== undefined ? d.available : item.available
@@ -4666,8 +4667,18 @@ function App() {
       });
     });
   };
+  // Glovo has its own price per item. For a Glovo payment, use the item's Glovo
+  // price, keeping any discount or upsell already on the line.
+  const cartPrice = function (x) {
+    if (payMethod !== "glovo") return x.price;
+    const m = menuItems.find(function (mi) {
+      return mi.id === x.id;
+    });
+    if (!m || !(m.glovoPrice > 0)) return x.price;
+    return Math.max(0, x.price + (m.glovoPrice - m.price));
+  };
   const total = cart.reduce(function (s, x) {
-    return s + x.price * x.qty;
+    return s + cartPrice(x) * x.qty;
   }, 0);
   const discountAmount = Math.max(0, Math.min(orderDiscount, total));
   const finalTotal = Math.max(0, total - discountAmount);
@@ -4698,7 +4709,9 @@ function App() {
     const o = {
       id: tsNow,
       no: orders.length + 1,
-      items: cart.slice(),
+      items: cart.map(function (x) {
+        return Object.assign({}, x, { price: cartPrice(x) });
+      }),
       total: finalTotal,
       subtotal: total,
       discount: discountAmount,
@@ -7366,7 +7379,7 @@ function App() {
         minWidth: 46,
         textAlign: "right"
       }
-    }, "Kes ", (item.price * item.qty).toLocaleString()), /*#__PURE__*/React.createElement("button", {
+    }, "Kes ", (cartPrice(item) * item.qty).toLocaleString()), /*#__PURE__*/React.createElement("button", {
       onClick: function () {
         setCart(function (c) {
           return c.filter(function (x) {
@@ -17850,6 +17863,7 @@ function App() {
         name: item.name,
         cat: item.cat,
         price: item.price,
+        glovoPrice: item.glovoPrice || "",
         icon: Array.isArray(item.icon) ? item.icon[0] : item.icon,
         portions: item.portions || "Single"
       });
@@ -18274,6 +18288,36 @@ function App() {
         setMenuEditDraft(function (d) {
           return Object.assign({}, d, {
             price: e.target.value
+          });
+        });
+      },
+      style: {
+        width: "100%",
+        background: C.surf2,
+        border: "1px solid " + C.accent,
+        borderRadius: 6,
+        padding: "7px 9px",
+        color: C.text,
+        fontSize: 14,
+        fontWeight: 700,
+        textAlign: "right",
+        outline: "none"
+      }
+    })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 9,
+        color: C.muted,
+        marginBottom: 3
+      }
+    }, "GLOVO PRICE (KES, optional)"), /*#__PURE__*/React.createElement("input", {
+      type: "number",
+      min: "0",
+      placeholder: "Same as base",
+      value: menuEditDraft.glovoPrice || "",
+      onChange: function (e) {
+        setMenuEditDraft(function (d) {
+          return Object.assign({}, d, {
+            glovoPrice: e.target.value
           });
         });
       },
