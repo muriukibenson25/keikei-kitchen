@@ -5223,6 +5223,15 @@ function App() {
       return s + o.total;
     }, 0);
   }, [unpaidOrders]);
+  // Tabs opened today only — used by the day's reconciliation. Older tabs still
+  // outstanding must not be counted against today's sales.
+  const todayTabTotal = useMemo(function () {
+    return unpaidOrders.filter(function (o) {
+      return o.date === currentDate;
+    }).reduce(function (s, o) {
+      return s + o.total;
+    }, 0);
+  }, [unpaidOrders, currentDate]);
 
   // ── Payment method breakdowns ────────────────────────────────────
   const todayCashSales = useMemo(function () {
@@ -9242,8 +9251,8 @@ function App() {
     val: todayMpesaSales,
     col: C.purple
   }, {
-    lbl: "Outstanding Tabs",
-    val: unpaidTotal,
+    lbl: "Tabs Today",
+    val: todayTabTotal,
     col: C.gold
   }].map(function (r) {
     const pct = todayTot > 0 ? r.val / todayTot * 100 : 0;
@@ -9289,7 +9298,7 @@ function App() {
       }
     })));
   }), function () {
-    const acc = todayCashSales + todayMpesaSales + unpaidTotal;
+    const acc = todayCashSales + todayMpesaSales + todayTabTotal;
     if (acc === todayTot && todayTot > 0) return /*#__PURE__*/React.createElement("div", {
       style: {
         fontSize: 10,
