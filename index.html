@@ -622,6 +622,7 @@ function otMeta(t) {
 // How an order was SOLD. A tab stays "tab" on its sale day even after it is paid
 // later; when it was paid is recorded by settledDate and the cash log.
 function salesMethod(o) {
+  if (o.payment === "glovo") return "glovo";
   return (o.tabSale || o.unpaid || o.payment === "tab") ? "tab" : o.payment;
 }
 const MENU = [{
@@ -1928,6 +1929,11 @@ const EXP_CATS = [{
   icon: "🚚",
   type: "opex"
 }, {
+  key: "platform_fees",
+  label: "Platform Commission (Glovo)",
+  icon: "🛵",
+  type: "opex"
+}, {
   key: "packaging",
   label: "Packaging",
   icon: "📦",
@@ -2394,7 +2400,7 @@ function WalkInSalesRows(props) {
           color: o.payment === "cash" ? C.green : o.unpaid ? C.gold : C.purple,
           fontWeight: 600
         }
-      }, o.unpaid ? "TAB" : o.payment === "cash" ? "💵 Cash" : "📱 M-Pesa"), /*#__PURE__*/React.createElement("span", {
+      }, o.unpaid ? "TAB" : o.payment === "glovo" ? "🛵 Glovo" : o.payment === "cash" ? "💵 Cash" : "📱 M-Pesa"), /*#__PURE__*/React.createElement("span", {
         style: {
           fontWeight: 700,
           fontSize: 12,
@@ -4399,6 +4405,10 @@ function App() {
   const [cashLog, setCashLog] = useState(function () {
     return lsLoad("cashLog", []);
   });
+  // Glovo payout form (reconcile tab)
+  const [glovoPayDate, setGlovoPayDate] = useState(currentDate);
+  const [glovoUpTo, setGlovoUpTo] = useState(currentDate);
+  const [glovoNet, setGlovoNet] = useState("");
   const [inv, setInv] = useState(function () {
     var loaded = lsLoad("inv", INV_SEED);
     // Stock is controlled solely by expense purchases and POS deductions.
@@ -5235,6 +5245,89 @@ function App() {
       return s + o.total;
     }, 0);
   }, [unpaidOrders]);
+  // Glovo orders are paid by Glovo later, net of its commission. They stay open
+  // until a payout is recorded against them.
+  const glovoOutstanding = useMemo(function () {
+    return orders.filter(function (o) {
+      return o.payment === "glovo" && !o.voided && !o.glovoSettledDate;
+    });
+  }, [orders]);
+  const todayGlovoTotal = useMemo(function () {
+    return todayOrders.filter(function (o) {
+      return salesMethod(o) === "glovo";
+    }).reduce(function (s, o) {
+      return s + o.total;
+    }, 0);
+  }, [todayOrders]);
+  // Records a Glovo payout: marks the orders up to the chosen date as paid, logs the
+  // net amount as an M-Pesa collection, and logs the difference as commission.
+  const recordGlovoPayout = function () {
+    const net = parseFloat(glovoNet) || 0;
+    const due = glovoOutstanding.filter(function (o) {
+      return o.date <= glovoUpTo;
+    });
+    if (net <= 0 || due.length === 0) return;
+    const gross = due.reduce(function (s, o) {
+      return s + o.total;
+    }, 0);
+    const commission = Math.max(0, Math.round((gross - net) * 100) / 100);
+    const t = new Date().toLocaleTimeString("en-KE", {
+      hour: "2-digit",
+      minute: "2-digit"
+    });
+    const ids = new Set(due.map(function (o) {
+      return o.id;
+    }));
+    setOrders(function (prev) {
+      return prev.map(function (o) {
+        return ids.has(o.id) ? Object.assign({}, o, { glovoSettledDate: glovoPayDate, glovoSettledTime: t }) : o;
+      });
+    });
+    setCashLog(function (l) {
+      return l.concat([{
+        id: Date.now(),
+        type: "Glovo Payout",
+        method: "mpesa",
+        amt: net,
+        note: "Glovo payout for orders up to " + glovoUpTo + " (gross Kes " + gross + ")",
+        time: t,
+        dir: "mpesa",
+        date: glovoPayDate
+      }]);
+    });
+    if (commission > 0) {
+      setExpenseLog(function (prev) {
+        return prev.concat([{
+          id: Date.now() + 1,
+          date: glovoPayDate,
+          time: t,
+          desc: "Glovo commission, orders up to " + glovoUpTo,
+          cat: "platform_fees",
+          amount: commission,
+          payMethod: "glovo",
+          lines: [{ cat: "platform_fees", desc: "Glovo commission", amount: commission }]
+        }]);
+      });
+    }
+    setGlovoNet("");
+  };
+  const renderGlovoPayout = function () {
+    const due = glovoOutstanding.filter(function (o) {
+      return o.date <= glovoUpTo;
+    });
+    const gross = due.reduce(function (s, o) {
+      return s + o.total;
+    }, 0);
+    const owedAll = glovoOutstanding.reduce(function (s, o) {
+      return s + o.total;
+    }, 0);
+    const net = parseFloat(glovoNet) || 0;
+    const commission = Math.max(0, gross - net);
+    const canRecord = net > 0 && due.length > 0;
+    const inputStyle = { background: C.surf2, border: "1px solid " + C.border, borderRadius: 6, color: C.text, padding: "6px 8px", fontSize: 12, width: "100%", boxSizing: "border-box" };
+    const rowStyle = { display: "flex", justifyContent: "space-between", fontSize: 12, color: C.muted, marginTop: 6 };
+    return /*#__PURE__*/React.createElement("div", { style: cs() }, /*#__PURE__*/React.createElement("div", { style: { fontWeight: 700, fontSize: 14, color: C.gold, marginBottom: 10 } }, "🛵 Glovo Payout"), /*#__PURE__*/React.createElement("div", { style: { fontSize: 12, color: C.muted } }, glovoOutstanding.length + " Glovo order(s) awaiting payout · Kes " + owedAll.toLocaleString()), /*#__PURE__*/React.createElement("div", { style: { marginTop: 10, fontSize: 11, color: C.muted } }, "Payout date"), /*#__PURE__*/React.createElement("input", { type: "date", value: glovoPayDate, onChange: function (e) { setGlovoPayDate(e.target.value); }, style: inputStyle }), /*#__PURE__*/React.createElement("div", { style: { marginTop: 8, fontSize: 11, color: C.muted } }, "Orders up to (inclusive)"), /*#__PURE__*/React.createElement("input", { type: "date", value: glovoUpTo, onChange: function (e) { setGlovoUpTo(e.target.value); }, style: inputStyle }), /*#__PURE__*/React.createElement("div", { style: { marginTop: 8, fontSize: 11, color: C.muted } }, "Net amount Glovo sent (Kes)"), /*#__PURE__*/React.createElement("input", { type: "number", min: "0", value: glovoNet, onChange: function (e) { setGlovoNet(e.target.value); }, style: inputStyle }), /*#__PURE__*/React.createElement("div", { style: rowStyle }, /*#__PURE__*/React.createElement("span", null, "Gross for these orders"), /*#__PURE__*/React.createElement("span", null, "Kes " + gross.toLocaleString())), /*#__PURE__*/React.createElement("div", { style: rowStyle }, /*#__PURE__*/React.createElement("span", null, "Commission (logged as expense)"), /*#__PURE__*/React.createElement("span", null, "Kes " + commission.toLocaleString())), /*#__PURE__*/React.createElement("button", { onClick: recordGlovoPayout, disabled: !canRecord, style: { marginTop: 12, width: "100%", padding: "9px", borderRadius: 7, border: "none", background: canRecord ? C.gold : C.surf2, color: C.text, fontWeight: 700, cursor: canRecord ? "pointer" : "not-allowed" } }, "Record Glovo payout"));
+  };
   // Tabs SOLD today (paid now or later) — the tab side of today's sales. Older tabs
   // settled today are collections, not today's sales, so they are not counted here.
   const todayTabTotal = useMemo(function () {
@@ -8025,7 +8118,7 @@ function App() {
           fontWeight: 700,
           whiteSpace: "nowrap"
         }
-      }, o.unpaid ? "📋 Tab" : isMpesa ? "📱 M-Pesa" : "💵 Cash")), /*#__PURE__*/React.createElement("td", {
+      }, o.unpaid ? "📋 Tab" : o.payment === "glovo" ? "🛵 Glovo" : isMpesa ? "📱 M-Pesa" : "💵 Cash")), /*#__PURE__*/React.createElement("td", {
         style: {
           padding: "8px 10px",
           color: C.muted
@@ -8891,7 +8984,7 @@ function App() {
         fontWeight: 700,
         flexShrink: 0
       }
-    }, o.unpaid ? "📋 Tab" : isMpesa ? "📱 M-Pesa" : "💵 Cash"), /*#__PURE__*/React.createElement("div", {
+    }, o.unpaid ? "📋 Tab" : o.payment === "glovo" ? "🛵 Glovo" : isMpesa ? "📱 M-Pesa" : "💵 Cash"), /*#__PURE__*/React.createElement("div", {
       style: {
         fontSize: 13,
         fontWeight: 700,
@@ -9030,7 +9123,7 @@ function App() {
       gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr",
       gap: 12
     }
-  }, /*#__PURE__*/React.createElement("div", {
+  }, renderGlovoPayout(),/*#__PURE__*/React.createElement("div", {
     style: cs()
   }, /*#__PURE__*/React.createElement("div", {
     style: {
@@ -9266,6 +9359,10 @@ function App() {
     lbl: "Tabs Today",
     val: todayTabTotal,
     col: C.gold
+  }, {
+    lbl: "Glovo Today",
+    val: todayGlovoTotal,
+    col: C.blue
   }].map(function (r) {
     const pct = todayTot > 0 ? r.val / todayTot * 100 : 0;
     return /*#__PURE__*/React.createElement("div", {
@@ -9310,7 +9407,7 @@ function App() {
       }
     })));
   }), function () {
-    const acc = todayCashSales + todayMpesaSales + todayTabTotal;
+    const acc = todayCashSales + todayMpesaSales + todayTabTotal + todayGlovoTotal;
     if (acc === todayTot && todayTot > 0) return /*#__PURE__*/React.createElement("div", {
       style: {
         fontSize: 10,
@@ -11605,7 +11702,7 @@ function App() {
           color: e.payMethod === "mpesa" ? C.purple : e.payMethod === "owner_loan" ? C.red : C.green,
           fontWeight: 600
         }
-      }, e.payMethod === "mpesa" ? "📱 M-Pesa" : e.payMethod === "owner_loan" ? "🏦 Owner Loan" : "💵 Cash"), lines.length > 1 && /*#__PURE__*/React.createElement("span", {
+      }, e.payMethod === "mpesa" ? "📱 M-Pesa" : e.payMethod === "owner_loan" ? "🏦 Owner Loan" : e.payMethod === "glovo" ? "🛵 Glovo" : "💵 Cash"), lines.length > 1 && /*#__PURE__*/React.createElement("span", {
         style: {
           color: C.accent,
           marginLeft: 4
@@ -16177,7 +16274,7 @@ function App() {
     // Cash paid out — excludes owner_loan lines, since those never touched business cash (owner paid the supplier directly)
     function cashPaidFor(catList) {
       return cfExpLog.reduce(function (s, e) {
-        if (e.payMethod === "owner_loan") return s;
+        if (e.payMethod === "owner_loan" || e.payMethod === "glovo") return s;
         var lines = e.lines || [{ cat: e.cat, amount: e.amount }];
         return s + lines.reduce(function (ls, l) { return ls + (catList.indexOf(l.cat) !== -1 ? (parseFloat(l.amount) || 0) : 0); }, 0);
       }, 0);
@@ -16185,14 +16282,19 @@ function App() {
     var cashCogsOut = cashPaidFor(["stock", "delivery"]);
     var cashLabourOut = cashPaidFor(["labour_cos"]);
     var cashOpexOut = cfExpLog.reduce(function (s, e) {
-      if (e.payMethod === "owner_loan") return s;
+      if (e.payMethod === "owner_loan" || e.payMethod === "glovo") return s;
       var lines = e.lines || [{ cat: e.cat, amount: e.amount }];
       return s + lines.reduce(function (ls, l) {
         var c = EXP_CATS.find(function (x) { return x.key === l.cat; });
         return ls + (!c || c.type !== "cogs" ? (parseFloat(l.amount) || 0) : 0);
       }, 0);
     }, 0);
-    var netOperating = cashSalesIn - cashCogsOut - cashLabourOut - cashOpexOut;
+    // Glovo pays the net amount into M-Pesa, so payouts are cash in. The commission is
+    // already netted out of the payout, so it is not counted again as cash out.
+    var glovoPayoutsIn = cashLog.filter(function (l) {
+      return l.type === "Glovo Payout" && (cfMonth === "all" || (l.date || "").startsWith(cfMonth));
+    }).reduce(function (s, l) { return s + (l.amt || 0); }, 0);
+    var netOperating = cashSalesIn + glovoPayoutsIn - cashCogsOut - cashLabourOut - cashOpexOut;
 
     var financingIn = cfCapital.reduce(function (s, c) { return s + c.amount; }, 0);
     var netCashFlow = netOperating + financingIn;
@@ -22845,7 +22947,7 @@ function App() {
       gap: 6,
       marginBottom: 12
     }
-  }, [["cash", "💵 Cash"], ["mpesa", "📱 M-Pesa"], ["tab", "📋 Pay Later"]].map(function (x) {
+  }, [["cash", "💵 Cash"], ["mpesa", "📱 M-Pesa"], ["tab", "📋 Pay Later"], ["glovo", "🛵 Glovo"]].map(function (x) {
     const k = x[0],
       l = x[1];
     return /*#__PURE__*/React.createElement("button", {
