@@ -619,6 +619,11 @@ const ORDER_TYPES = {
 function otMeta(t) {
   return ORDER_TYPES[t] || ORDER_TYPES["dine-in"];
 }
+// How an order was SOLD. A tab stays "tab" on its sale day even after it is paid
+// later; when it was paid is recorded by settledDate and the cash log.
+function salesMethod(o) {
+  return (o.tabSale || o.unpaid || o.payment === "tab") ? "tab" : o.payment;
+}
 const MENU = [{
   id: 1,
   name: "Beans",
@@ -4380,7 +4385,13 @@ function App() {
   const [editOrderDateId, setEditOrderDateId] = useState(null); // order id whose date is being corrected
   const [editOrderDateVal, setEditOrderDateVal] = useState(""); // the new date value
   const [orders, setOrders] = useState(function () {
-    return lsLoad("orders", []);
+    // Orders settled before tabSale existed had their payment overwritten with the
+    // settlement method. Mark them as tab sales so sales reports keep them on their
+    // sale day. Non-destructive: the payment field itself is left unchanged.
+    return lsLoad("orders", []).map(function (o) {
+      if (o.settledDate && o.tabSale === undefined) return Object.assign({}, o, { tabSale: true });
+      return o;
+    });
   });
   const [drawer, setDrawer] = useState(function () {
     return lsLoad("drawer", 0);
@@ -4691,6 +4702,7 @@ function App() {
         minute: "2-digit"
       }),
       unpaid: isTab,
+      tabSale: isTab,
       label: custNote ? custNote : ""
     };
     // Compute inventory deductions up front (based on current `inv`) so we can
@@ -5223,27 +5235,27 @@ function App() {
       return s + o.total;
     }, 0);
   }, [unpaidOrders]);
-  // Tabs opened today only — used by the day's reconciliation. Older tabs still
-  // outstanding must not be counted against today's sales.
+  // Tabs SOLD today (paid now or later) — the tab side of today's sales. Older tabs
+  // settled today are collections, not today's sales, so they are not counted here.
   const todayTabTotal = useMemo(function () {
-    return unpaidOrders.filter(function (o) {
-      return o.date === currentDate;
+    return todayOrders.filter(function (o) {
+      return salesMethod(o) === "tab";
     }).reduce(function (s, o) {
       return s + o.total;
     }, 0);
-  }, [unpaidOrders, currentDate]);
+  }, [todayOrders]);
 
   // ── Payment method breakdowns ────────────────────────────────────
   const todayCashSales = useMemo(function () {
     return todayOrders.filter(function (o) {
-      return o.payment === "cash";
+      return salesMethod(o) === "cash";
     }).reduce(function (s, o) {
       return s + o.total;
     }, 0);
   }, [todayOrders]);
   const todayMpesaSales = useMemo(function () {
     return todayOrders.filter(function (o) {
-      return o.payment === "mpesa";
+      return salesMethod(o) === "mpesa";
     }).reduce(function (s, o) {
       return s + o.total;
     }, 0);
@@ -8463,7 +8475,7 @@ function App() {
     col: C.green,
     ic: "💵",
     sub: orders.filter(function (o) {
-      return o.date === currentDate && o.payment === "cash" && !o.voided;
+      return o.date === currentDate && salesMethod(o) === "cash" && !o.voided;
     }).length + " orders"
   }, {
     lbl: "M-Pesa Today",
@@ -8471,7 +8483,7 @@ function App() {
     col: C.purple,
     ic: "📱",
     sub: orders.filter(function (o) {
-      return o.date === currentDate && o.payment === "mpesa" && !o.voided;
+      return o.date === currentDate && salesMethod(o) === "mpesa" && !o.voided;
     }).length + " orders"
   }, {
     lbl: "Outstanding Tabs",
@@ -13636,7 +13648,7 @@ function App() {
       dayMap[d].items += o.items ? o.items.reduce(function (s, i) {
         return s + i.qty;
       }, 0) : 0;
-      if (o.payment === "cash") dayMap[d].cash += o.total;else dayMap[d].mpesa += o.total;
+      if (salesMethod(o) === "cash") dayMap[d].cash += o.total;else if (salesMethod(o) === "mpesa") dayMap[d].mpesa += o.total;
     });
     const rows = Object.values(dayMap).sort(function (a, b) {
       return b.date.localeCompare(a.date);
@@ -16440,11 +16452,11 @@ function App() {
           return s + (i.qty || 0);
         }, 0);
         // payment split — tabs are unpaid so not yet cash or mpesa
-        if (o.unpaid) {
+        if (salesMethod(o) === "tab") {
           dayMap[d].tabs += o.total;
-        } else if (o.payment === "cash") {
+        } else if (salesMethod(o) === "cash") {
           dayMap[d].cash += o.total;
-        } else if (o.payment === "mpesa") {
+        } else if (salesMethod(o) === "mpesa") {
           dayMap[d].mpesa += o.total;
         }
       });
@@ -16614,7 +16626,7 @@ function App() {
         } else if (o.type === "delivery") dayMap3[d].delivery += o.total;
         else if (o.type === "takeaway") dayMap3[d].takeaway += o.total;
         else dayMap3[d].dineIn += o.total;
-        if (o.unpaid) dayMap3[d].tabs += o.total;else if (o.payment === "cash") dayMap3[d].cash += o.total;else if (o.payment === "mpesa") dayMap3[d].mpesa += o.total;
+        if (salesMethod(o) === "tab") dayMap3[d].tabs += o.total;else if (salesMethod(o) === "cash") dayMap3[d].cash += o.total;else if (salesMethod(o) === "mpesa") dayMap3[d].mpesa += o.total;
       });
       var expByDay3 = {};
       expenseLog.forEach(function (e) {
@@ -19626,7 +19638,7 @@ function App() {
         };
         byDate[o.date].orders++;
         byDate[o.date].total += o.total;
-        if (o.unpaid) byDate[o.date].tab += o.total;else if (o.payment === "cash") byDate[o.date].cash += o.total;else if (o.payment === "mpesa") byDate[o.date].mpesa += o.total;
+        if (salesMethod(o) === "tab") byDate[o.date].tab += o.total;else if (salesMethod(o) === "cash") byDate[o.date].cash += o.total;else if (salesMethod(o) === "mpesa") byDate[o.date].mpesa += o.total;
       });
       const rows = Object.values(byDate).sort(function (a, b) {
         return b.date.localeCompare(a.date);
@@ -23456,9 +23468,9 @@ function writeOrdersByDay(ss, orders) {
       sh.appendRow([o.no, o.time, typeLabel, payment, status,
                     items, o.itemCount, o.total, o.note || ""]);
 
-      if (!o.unpaid) {
-        if (o.payment === "cash")  cashTotal  += o.total;
-        if (o.payment === "mpesa") mpesaTotal += o.total;
+      if (salesMethod(o) !== "tab") {
+        if (salesMethod(o) === "cash")  cashTotal  += o.total;
+        if (salesMethod(o) === "mpesa") mpesaTotal += o.total;
       } else {
         tabTotal += o.total;
       }
@@ -23542,9 +23554,9 @@ function writeDailySummary(ss, orders, expenses) {
       byDate[d].tk += o.total;
     }
 
-    if (!o.unpaid) {
-      if (o.payment === "cash")  byDate[d].cash  += o.total;
-      if (o.payment === "mpesa") byDate[d].mpesa += o.total;
+    if (salesMethod(o) !== "tab") {
+      if (salesMethod(o) === "cash")  byDate[d].cash  += o.total;
+      if (salesMethod(o) === "mpesa") byDate[d].mpesa += o.total;
     } else {
       byDate[d].tabs += o.total;
     }
